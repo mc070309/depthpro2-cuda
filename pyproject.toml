@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "depthpro2-cuda"
+version = "0.1.0"
+description = "Zero-PyTorch NVIDIA Blackwell (sm_120a) MXFP8 + PTX FlashAttention + Ring KV Cache inference engine for Apple Depth Pro 2 (S/B/L/H+)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
