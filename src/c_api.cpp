@@ -129,4 +129,16 @@ DEPTHPRO2_API int32_t depthpro2_stream_step(
     }
 }
 
+DEPTHPRO2_API int32_t depthpro2_export_mxfp8(const char* src_dir, const char* dst_dir) {
+    try {
+        g_last_err.clear();
+        if (!src_dir || !dst_dir) throw std::runtime_error("Null src_dir or dst_dir");
+        depthpro2::export_depthpro2_mxfp8(src_dir, dst_dir);
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(e.what());
+        return -1;
+    }
+}
+
 } // extern "C"

@@ -89,6 +89,8 @@ def _bind_api(lib: ctypes.CDLL) -> None:
     lib.depthpro2_stream_reset.restype = i32
     lib.depthpro2_stream_step.argtypes = [vp, u8p, f32, f32p, f32p, stp]
     lib.depthpro2_stream_step.restype = i32
+    lib.depthpro2_export_mxfp8.argtypes = [cp, cp]
+    lib.depthpro2_export_mxfp8.restype = i32
 
 
 def _as_rgb_u8(image: str | Path | Image.Image | np.ndarray) -> np.ndarray:
@@ -107,6 +109,15 @@ def _as_rgb_u8(image: str | Path | Image.Image | np.ndarray) -> np.ndarray:
 def focal_mm_to_px(focal_35mm_equiv: float, width: int, height: int) -> float:
     """Convert 35mm equivalent focal length (mm) to pixel focal length (36x24mm full-frame sensor)."""
     return float(focal_35mm_equiv) * max(width, height) / 36.0
+
+
+def export_mxfp8(src_dir: str | Path, dst_dir: str | Path) -> None:
+    """Export pre-quantized Blackwell MXFP8 safetensors checkpoint (S/B/L/H+ -> MXFP8+BF16+FP32, focal -> BF16)."""
+    lib = _load_dll()
+    rc = lib.depthpro2_export_mxfp8(str(src_dir).encode("utf-8"), str(dst_dir).encode("utf-8"))
+    if rc != 0:
+        err = lib.depthpro2_last_error()
+        raise RuntimeError(err.decode("utf-8") if err else "depthpro2_export_mxfp8 failed")
 
 
 class DepthPro2Engine:

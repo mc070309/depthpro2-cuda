@@ -146,4 +146,8 @@ void load_fov_weights(
     FovWeights&        out,
     cudaStream_t       stream);
 
+void export_depthpro2_mxfp8(
+    const std::string& src_dir,
+    const std::string& dst_dir);
+
 } // namespace depthpro2

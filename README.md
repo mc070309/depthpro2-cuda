@@ -9,6 +9,7 @@
 [![VRAM](https://img.shields.io/badge/H%2B%20872M%20Weights-934%20MB-BC8CFF?style=flat-square)]()
 [![4K](https://img.shields.io/badge/Native%204K%20on%208GB-1.44s%20(B)%20%7C%206.11s%20(H%2B)-58A6FF?style=flat-square)]()
 [![Streaming](https://img.shields.io/badge/Ring%20KV%20Stream-40.6%20FPS%20(B)%20%7C%2011.7%20FPS%20(H%2B)-F0883E?style=flat-square)]()
+[![HuggingFace](https://img.shields.io/badge/🤗%20Pre--Quantized%20MXFP8-Friday937%2FDepthPro2--MXFP8--Blackwell-FFD21E?style=flat-square)](https://huggingface.co/Friday937/DepthPro2-MXFP8-Blackwell)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 *Runs the full **872M `DepthPro2-H+`** (DINOv3 ViT + Multi-View Cross-Frame Ring KV Cache + DPT Decoder + `DepthPro2-focal`) all the way to **native 4K (`3840×2160`)** on an **8 GB RTX 5060 Laptop GPU** with **zero PyTorch***
@@ -66,6 +67,31 @@
 | BF16 Baseline (v1) | `186.1 ms` | `118.5 ms` | `327.7 ms` | `1.00&times;` | `1.000000` |
 | MXFP8 ViT + BF16 Attn (v1) | `123.5 ms` | `123.2 ms` | `269.9 ms` | `1.21&times;` | `0.999974` |
 | **MXFP8 + FP8 `s_vt` `m16n8k32` Attn + Fused Biases + TF32/dot32 Head (v3)** | **`82.5 ms`** (`2.26&times;`) | **`58.2 ms`** (`2.04&times;`) | **`158.9 ms`** | **`2.06&times;`** | **`0.999531`** |
+
+---
+
+## Pre-Quantized MXFP8 Checkpoints (Hugging Face)
+
+Skip the `5.30 GB` upstream FP32 downloads and load pre-quantized Blackwell `sm_120a` MXFP8 `.safetensors` directly via zero-overhead DMA (**up to `7.1×` faster cold start**, **`CosSim = 1.000000`, `MaxAbsDiff = 0.00e+00`** bit-exact vs live quantization):
+
+- **Hugging Face Repo**: [**`Friday937/DepthPro2-MXFP8-Blackwell`**](https://huggingface.co/Friday937/DepthPro2-MXFP8-Blackwell) *(Apple AMLR non-commercial research license)*
+
+| Tier | Upstream FP32 | Pre-Quantized MXFP8 | Size Reduction | Cold Load (`FP32 → MXFP8`) | Parity vs Live MXFP8 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`H+`** (872M) | `3,488.5 MB` | **`932.4 MB`** | **3.74×** | `9.33 s → 1.31 s` (**7.1×**) | `CosSim = 1.000000` (`0.00e+00`) |
+| **`L`** (326M) | `1,335.9 MB` | **`376.2 MB`** | **3.55×** | `3.60 s → 0.62 s` (**5.8×**) | `CosSim = 1.000000` (`0.00e+00`) |
+| **`B`** (108M) | `386.1 MB` | **`111.0 MB`** | **3.48×** | `1.31 s → 0.23 s` (**5.8×**) | `CosSim = 1.000000` (`0.00e+00`) |
+| **`focal`** (23.5M) | `93.8 MB` | **`46.9 MB`** (BF16) | **2.00×** | — | `f_px diff = 0.00e+00` |
+
+```bash
+huggingface-cli download Friday937/DepthPro2-MXFP8-Blackwell --local-dir ./DepthPro2-MXFP8
+```
+
+Or export your own pre-quantized MXFP8 `.safetensors` checkpoint from any upstream `DepthPro2` tier in one line:
+```python
+import depthpro2_cuda as dp2
+dp2.export_mxfp8("/path/to/DepthPro2-H", "./DepthPro2-MXFP8/H")
+```
 
 ---
 

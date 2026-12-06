@@ -96,6 +96,11 @@ DEPTHPRO2_API int32_t depthpro2_stream_step(
     float*           depth_out,
     DepthPro2StatsC* stats_out);
 
+// Export pre-quantized Blackwell MXFP8 safetensors checkpoint (B/L/H/S -> MXFP8+BF16+FP32, focal -> BF16).
+DEPTHPRO2_API int32_t depthpro2_export_mxfp8(
+    const char* src_dir,
+    const char* dst_dir);
+
 #ifdef __cplusplus
 }
 #endif

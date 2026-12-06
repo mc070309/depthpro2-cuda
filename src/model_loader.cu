@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -130,16 +131,114 @@ MxFp8Weight upload_mxfp8_mat(
     return w;
 }
 
+class RawSafetensorsReader {
+public:
+    explicit RawSafetensorsReader(const std::string& path) : f_(path, std::ios::binary) {
+        if (!f_) throw std::runtime_error("Cannot open safetensors for raw read: " + path);
+        uint64_t hlen = 0;
+        f_.read(reinterpret_cast<char*>(&hlen), 8);
+        if (!f_) throw std::runtime_error("Failed reading header len: " + path);
+        data_base_ = 8ULL + hlen;
+    }
+
+    std::vector<uint8_t> read_bytes(const blackwell::SafetensorInfo& info) {
+        const size_t nbytes = static_cast<size_t>(info.data_end - info.data_begin);
+        std::vector<uint8_t> out(nbytes);
+        f_.seekg(static_cast<std::streamoff>(data_base_ + info.data_begin), std::ios::beg);
+        f_.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nbytes));
+        if (!f_) throw std::runtime_error("Failed raw tensor read: " + info.name);
+        return out;
+    }
+
+private:
+    std::ifstream f_;
+    uint64_t      data_base_ = 0;
+};
+
+struct SafetensorsEntry {
+    std::string          name;
+    std::string          dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+void write_safetensors_file(
+    const std::string&                                   out_path,
+    const std::vector<std::pair<std::string, std::string>>& metadata,
+    const std::vector<SafetensorsEntry>&                 entries) {
+    std::ostringstream hdr;
+    hdr << "{";
+    bool first = true;
+    if (!metadata.empty()) {
+        hdr << "\"__metadata__\":{";
+        for (size_t i = 0; i < metadata.size(); ++i) {
+            if (i > 0) hdr << ",";
+            hdr << "\"" << metadata[i].first << "\":\"" << metadata[i].second << "\"";
+        }
+        hdr << "}";
+        first = false;
+    }
+    uint64_t offset = 0;
+    for (const auto& e : entries) {
+        if (!first) hdr << ",";
+        first = false;
+        const uint64_t next = offset + static_cast<uint64_t>(e.bytes.size());
+        hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+        for (size_t j = 0; j < e.shape.size(); ++j) {
+            if (j > 0) hdr << ",";
+            hdr << e.shape[j];
+        }
+        hdr << "],\"data_offsets\":[" << offset << "," << next << "]}";
+        offset = next;
+    }
+    hdr << "}";
+    std::string hstr = hdr.str();
+    while (hstr.size() % 8 != 0) hstr.push_back(' ');
+    const uint64_t hlen = static_cast<uint64_t>(hstr.size());
+
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Cannot create safetensors: " + out_path);
+    out.write(reinterpret_cast<const char*>(&hlen), 8);
+    out.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+    for (const auto& e : entries) {
+        if (!e.bytes.empty()) {
+            out.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+        }
+    }
+    if (!out) throw std::runtime_error("Write failed for safetensors: " + out_path);
+}
+
 void load_linear(
     const blackwell::SafetensorsFile& st,
+    RawSafetensorsReader* raw_reader,
     const std::string& name,
     int32_t rows, int32_t cols,
     bool use_mxfp8,
+    bool prequant,
     blackwell::GpuArena& arena,
     bf16* d_stage, size_t stage_elems,
     MxFp8Weight& out_mx,
     const bf16*& out_bf16,
     cudaStream_t stream) {
+    if (prequant) {
+        const std::string sf_name = name + "_scale_swizzled";
+        auto q_bytes  = raw_reader->read_bytes(st.tensor_info(name));
+        auto sf_bytes = raw_reader->read_bytes(st.tensor_info(sf_name));
+        if (q_bytes.size() != static_cast<size_t>(rows) * cols) {
+            throw std::runtime_error("MXFP8 weight byte size mismatch for " + name);
+        }
+        if (sf_bytes.size() != blackwell::mxfp8_sf_bytes(rows, cols)) {
+            throw std::runtime_error("MXFP8 scale byte size mismatch for " + sf_name);
+        }
+        fp8_e4m3* q_ptr  = arena.alloc<fp8_e4m3>(q_bytes.size());
+        uint8_t*  sf_ptr = arena.alloc<uint8_t>(sf_bytes.size());
+        CUDA_CHECK(cudaMemcpyAsync(q_ptr,  q_bytes.data(),  q_bytes.size(),  cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(sf_ptr, sf_bytes.data(), sf_bytes.size(), cudaMemcpyHostToDevice, stream));
+        out_mx.data = q_ptr;
+        out_mx.sf   = sf_ptr;
+        out_bf16    = nullptr;
+        return;
+    }
     auto h = st.read_bf16(name);
     if (use_mxfp8) {
         out_mx = upload_mxfp8_mat(arena, h, rows, cols, d_stage, stage_elems, stream);
@@ -193,7 +292,16 @@ void load_depthpro2_weights(
     out.use_mxfp8 = use_mxfp8;
     const auto& c = out.cfg;
 
-    blackwell::SafetensorsFile st(model_dir + "/model.safetensors");
+    const std::string st_path = model_dir + "/model.safetensors";
+    blackwell::SafetensorsFile st(st_path);
+    const bool prequant = st.has_tensor("encoder.blocks.0.attn.qkv.weight_scale_swizzled");
+    if (prequant && !use_mxfp8) {
+        throw std::runtime_error("Pre-quantized MXFP8 checkpoint requires use_mxfp8=true");
+    }
+    std::unique_ptr<RawSafetensorsReader> raw_reader;
+    if (prequant) {
+        raw_reader = std::make_unique<RawSafetensorsReader>(st_path);
+    }
 
     // Generous upper bound for single-allocation GPU weight arena
     const size_t bytes_per_vit_param = use_mxfp8 ? 2ULL : 3ULL; // incl. sf overhead + alignment
@@ -203,12 +311,12 @@ void load_depthpro2_weights(
     out.arena = std::make_unique<blackwell::GpuArena>(arena_bytes);
     auto& ar = *out.arena;
 
-    // Temporary GPU BF16 staging buffer for MXFP8 weight quantization (freed right after load)
+    // Temporary GPU BF16 staging buffer for live MXFP8 weight quantization (skipped for prequant checkpoints!)
     const size_t vit_max_elems = static_cast<size_t>(c.use_swiglu ? 2 * c.mlp_dim : std::max(3 * c.embed_dim, c.mlp_dim)) * c.embed_dim;
     const size_t dpt_max_elems = static_cast<size_t>(c.dim_decoder) * 9 * std::max({c.dims_reassemble[0], c.dims_reassemble[1], c.dims_reassemble[2], c.dims_reassemble[3], c.dim_decoder});
     const size_t max_mat_elems = std::max(vit_max_elems, dpt_max_elems);
     bf16* d_stage = nullptr;
-    if (use_mxfp8) {
+    if (use_mxfp8 && !prequant) {
         CUDA_CHECK(cudaMalloc(&d_stage, max_mat_elems * sizeof(bf16)));
     }
 
@@ -234,30 +342,35 @@ void load_depthpro2_weights(
             b.gamma_1 = upload_vec(ar, st.read_bf16(p + "gamma_1"), stream);
             b.gamma_2 = upload_vec(ar, st.read_bf16(p + "gamma_2"), stream);
 
-            load_linear(st, p + "attn.qkv.weight", 3 * c.embed_dim, c.embed_dim, use_mxfp8, ar, d_stage, max_mat_elems, b.qkv_w, b.qkv_bf16, stream);
-            load_linear(st, p + "attn.proj.weight", c.embed_dim, c.embed_dim, use_mxfp8, ar, d_stage, max_mat_elems, b.proj_w, b.proj_bf16, stream);
+            load_linear(st, raw_reader.get(), p + "attn.qkv.weight", 3 * c.embed_dim, c.embed_dim, use_mxfp8, prequant, ar, d_stage, max_mat_elems, b.qkv_w, b.qkv_bf16, stream);
+            load_linear(st, raw_reader.get(), p + "attn.proj.weight", c.embed_dim, c.embed_dim, use_mxfp8, prequant, ar, d_stage, max_mat_elems, b.proj_w, b.proj_bf16, stream);
             b.proj_b = upload_vec(ar, st.read_bf16(p + "attn.proj.bias"), stream);
 
             if (c.use_swiglu) {
-                // Concatenate [fc1_g; fc1_x] -> [2*mlp_dim, embed_dim]
-                auto wg = st.read_bf16(p + "mlp.fc1_g.weight");
-                auto wx = st.read_bf16(p + "mlp.fc1_x.weight");
-                wg.insert(wg.end(), wx.begin(), wx.end());
-                if (use_mxfp8) {
-                    b.fc1_w = upload_mxfp8_mat(ar, wg, 2 * c.mlp_dim, c.embed_dim, d_stage, max_mat_elems, stream);
+                if (prequant && st.has_tensor(p + "mlp.fc1.weight_scale_swizzled")) {
+                    load_linear(st, raw_reader.get(), p + "mlp.fc1.weight", 2 * c.mlp_dim, c.embed_dim, use_mxfp8, true, ar, d_stage, max_mat_elems, b.fc1_w, b.fc1_bf16, stream);
+                    b.fc1_b = upload_vec(ar, st.read_bf16(p + "mlp.fc1.bias"), stream);
                 } else {
-                    b.fc1_bf16 = upload_vec(ar, wg, stream);
+                    // Concatenate [fc1_g; fc1_x] -> [2*mlp_dim, embed_dim]
+                    auto wg = st.read_bf16(p + "mlp.fc1_g.weight");
+                    auto wx = st.read_bf16(p + "mlp.fc1_x.weight");
+                    wg.insert(wg.end(), wx.begin(), wx.end());
+                    if (use_mxfp8) {
+                        b.fc1_w = upload_mxfp8_mat(ar, wg, 2 * c.mlp_dim, c.embed_dim, d_stage, max_mat_elems, stream);
+                    } else {
+                        b.fc1_bf16 = upload_vec(ar, wg, stream);
+                    }
+                    auto bg = st.read_bf16(p + "mlp.fc1_g.bias");
+                    auto bx = st.read_bf16(p + "mlp.fc1_x.bias");
+                    bg.insert(bg.end(), bx.begin(), bx.end());
+                    b.fc1_b = upload_vec(ar, bg, stream);
                 }
-                auto bg = st.read_bf16(p + "mlp.fc1_g.bias");
-                auto bx = st.read_bf16(p + "mlp.fc1_x.bias");
-                bg.insert(bg.end(), bx.begin(), bx.end());
-                b.fc1_b = upload_vec(ar, bg, stream);
             } else {
-                load_linear(st, p + "mlp.fc1.weight", c.mlp_dim, c.embed_dim, use_mxfp8, ar, d_stage, max_mat_elems, b.fc1_w, b.fc1_bf16, stream);
+                load_linear(st, raw_reader.get(), p + "mlp.fc1.weight", c.mlp_dim, c.embed_dim, use_mxfp8, prequant, ar, d_stage, max_mat_elems, b.fc1_w, b.fc1_bf16, stream);
                 b.fc1_b = upload_vec(ar, st.read_bf16(p + "mlp.fc1.bias"), stream);
             }
 
-            load_linear(st, p + "mlp.fc2.weight", c.embed_dim, c.mlp_dim, use_mxfp8, ar, d_stage, max_mat_elems, b.fc2_w, b.fc2_bf16, stream);
+            load_linear(st, raw_reader.get(), p + "mlp.fc2.weight", c.embed_dim, c.mlp_dim, use_mxfp8, prequant, ar, d_stage, max_mat_elems, b.fc2_w, b.fc2_bf16, stream);
             b.fc2_b = upload_vec(ar, st.read_bf16(p + "mlp.fc2.bias"), stream);
         }
 
@@ -392,6 +505,208 @@ void load_fov_weights(
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     out.loaded = true;
+}
+
+void export_depthpro2_mxfp8(const std::string& src_dir, const std::string& dst_dir) {
+    namespace fs = std::filesystem;
+    fs::create_directories(dst_dir);
+    fs::copy_file(fs::path(src_dir) / "config.json", fs::path(dst_dir) / "config.json",
+                  fs::copy_options::overwrite_existing);
+
+    blackwell::SafetensorsFile st(src_dir + "/model.safetensors");
+    std::vector<SafetensorsEntry> entries;
+
+    auto add_bf16 = [&](const std::string& name, const std::vector<bf16>& v, const std::vector<int64_t>& shape) {
+        SafetensorsEntry e;
+        e.name = name;
+        e.dtype = "BF16";
+        e.shape = shape;
+        e.bytes.resize(v.size() * sizeof(bf16));
+        std::memcpy(e.bytes.data(), v.data(), e.bytes.size());
+        entries.push_back(std::move(e));
+    };
+    auto copy_bf16 = [&](const std::string& name) {
+        add_bf16(name, st.read_bf16(name), st.tensor_info(name).shape);
+    };
+    auto copy_f32 = [&](const std::string& name) {
+        auto v = st.read_f32(name);
+        SafetensorsEntry e;
+        e.name = name;
+        e.dtype = "F32";
+        e.shape = st.tensor_info(name).shape;
+        e.bytes.resize(v.size() * sizeof(float));
+        std::memcpy(e.bytes.data(), v.data(), e.bytes.size());
+        entries.push_back(std::move(e));
+    };
+
+    // Case 1: DepthPro2-focal (export clean lossless BF16 -> 47 MB)
+    if (st.has_tensor("trunk.patch_embed.proj.weight")) {
+        copy_bf16("trunk.patch_embed.proj.weight");
+        copy_bf16("trunk.patch_embed.proj.bias");
+        copy_bf16("trunk.cls_token");
+        copy_bf16("trunk.reg_token");
+        for (int i = 0; i < 12; ++i) {
+            const std::string p = "trunk.blocks." + std::to_string(i) + ".";
+            for (const char* s : {"norm1.weight","norm1.bias","norm2.weight","norm2.bias","gamma_1","gamma_2",
+                                  "attn.qkv.weight","attn.proj.weight","attn.proj.bias",
+                                  "mlp.fc1.weight","mlp.fc1.bias","mlp.fc2.weight","mlp.fc2.bias"}) {
+                copy_bf16(p + s);
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            copy_bf16("head.tap_norms." + std::to_string(i) + ".weight");
+            copy_bf16("head.tap_norms." + std::to_string(i) + ".bias");
+        }
+        copy_bf16("head.proj.weight");
+        copy_bf16("head.proj.bias");
+        copy_bf16("head.query");
+        copy_bf16("head.prefix_embed");
+        for (int i = 0; i < 2; ++i) {
+            const std::string p = "head.blocks." + std::to_string(i) + ".";
+            for (const char* s : {"norm1.weight","norm1.bias","attn.qkv.weight","attn.qkv.bias",
+                                  "attn.proj.weight","attn.proj.bias","norm2.weight","norm2.bias",
+                                  "mlp.fc1.weight","mlp.fc1.bias","mlp.fc2.weight","mlp.fc2.bias"}) {
+                copy_bf16(p + s);
+            }
+        }
+        copy_bf16("head.norm.weight");
+        copy_bf16("head.norm.bias");
+        copy_bf16("head.out.weight");
+        copy_bf16("head.out.bias");
+
+        write_safetensors_file(
+            dst_dir + "/model.safetensors",
+            {{"format", "depthpro2_bf16_v1"}, {"source", "apple/DepthPro2-focal"}},
+            entries);
+        return;
+    }
+
+    // Case 2: DepthPro2-{S,B,L,H+} -> Blackwell MXFP8 ViT + BF16 Decoder + FP32 Head
+    const auto c = load_depthpro2_config(src_dir + "/config.json");
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+
+    const size_t max_elems = static_cast<size_t>(c.use_swiglu ? 2 * c.mlp_dim : std::max(3 * c.embed_dim, c.mlp_dim)) * c.embed_dim;
+    const size_t max_sf    = blackwell::mxfp8_sf_bytes(c.use_swiglu ? 2 * c.mlp_dim : std::max(3 * c.embed_dim, c.mlp_dim), std::max(c.embed_dim, c.mlp_dim));
+    bf16*     d_bf16 = nullptr;
+    fp8_e4m3* d_fp8  = nullptr;
+    uint8_t*  d_sf   = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_bf16, max_elems * sizeof(bf16)));
+    CUDA_CHECK(cudaMalloc(&d_fp8,  max_elems));
+    CUDA_CHECK(cudaMalloc(&d_sf,   max_sf));
+
+    auto quantize_and_add = [&](const std::string& name, const std::vector<bf16>& host_bf16, int32_t rows, int32_t cols) {
+        const size_t nbytes = static_cast<size_t>(rows) * cols;
+        const size_t sf_bytes = blackwell::mxfp8_sf_bytes(rows, cols);
+        CUDA_CHECK(cudaMemcpyAsync(d_bf16, host_bf16.data(), nbytes * sizeof(bf16), cudaMemcpyHostToDevice, stream));
+        blackwell::quantize_weight_bf16_to_mxfp8(d_bf16, d_fp8, d_sf, rows, cols, stream);
+
+        SafetensorsEntry eq;
+        eq.name  = name;
+        eq.dtype = "F8_E4M3";
+        eq.shape = {rows, cols};
+        eq.bytes.resize(nbytes);
+        CUDA_CHECK(cudaMemcpyAsync(eq.bytes.data(), d_fp8, nbytes, cudaMemcpyDeviceToHost, stream));
+
+        SafetensorsEntry es;
+        es.name  = name + "_scale_swizzled";
+        es.dtype = "U8";
+        es.shape = {static_cast<int64_t>(sf_bytes)};
+        es.bytes.resize(sf_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(es.bytes.data(), d_sf, sf_bytes, cudaMemcpyDeviceToHost, stream));
+
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        entries.push_back(std::move(eq));
+        entries.push_back(std::move(es));
+    };
+
+    try {
+        copy_bf16("encoder.patch_embed.proj.weight");
+        copy_bf16("encoder.patch_embed.proj.bias");
+        copy_bf16("encoder.cls_token");
+        copy_bf16("encoder.reg_token");
+
+        for (int32_t i = 0; i < c.num_layers; ++i) {
+            const std::string p = "encoder.blocks." + std::to_string(i) + ".";
+            copy_bf16(p + "norm1.weight");
+            copy_bf16(p + "norm1.bias");
+            copy_bf16(p + "norm2.weight");
+            copy_bf16(p + "norm2.bias");
+            copy_bf16(p + "gamma_1");
+            copy_bf16(p + "gamma_2");
+
+            quantize_and_add(p + "attn.qkv.weight", st.read_bf16(p + "attn.qkv.weight"), 3 * c.embed_dim, c.embed_dim);
+            quantize_and_add(p + "attn.proj.weight", st.read_bf16(p + "attn.proj.weight"), c.embed_dim, c.embed_dim);
+            copy_bf16(p + "attn.proj.bias");
+
+            if (c.use_swiglu) {
+                auto wg = st.read_bf16(p + "mlp.fc1_g.weight");
+                auto wx = st.read_bf16(p + "mlp.fc1_x.weight");
+                wg.insert(wg.end(), wx.begin(), wx.end());
+                quantize_and_add(p + "mlp.fc1.weight", wg, 2 * c.mlp_dim, c.embed_dim);
+                auto bg = st.read_bf16(p + "mlp.fc1_g.bias");
+                auto bx = st.read_bf16(p + "mlp.fc1_x.bias");
+                bg.insert(bg.end(), bx.begin(), bx.end());
+                add_bf16(p + "mlp.fc1.bias", bg, {2 * c.mlp_dim});
+            } else {
+                quantize_and_add(p + "mlp.fc1.weight", st.read_bf16(p + "mlp.fc1.weight"), c.mlp_dim, c.embed_dim);
+                copy_bf16(p + "mlp.fc1.bias");
+            }
+            quantize_and_add(p + "mlp.fc2.weight", st.read_bf16(p + "mlp.fc2.weight"), c.embed_dim, c.mlp_dim);
+            copy_bf16(p + "mlp.fc2.bias");
+        }
+
+        for (int i = 0; i < 4; ++i) {
+            const std::string p = "encoder.reassemble." + std::to_string(i) + ".";
+            copy_bf16(p + "0.weight");
+            copy_bf16(p + "0.bias");
+        }
+        copy_bf16("encoder.reassemble.0.1.weight");
+        copy_bf16("encoder.reassemble.0.1.bias");
+        copy_bf16("encoder.reassemble.1.1.weight");
+        copy_bf16("encoder.reassemble.1.1.bias");
+        copy_bf16("encoder.reassemble.3.1.weight");
+        copy_bf16("encoder.reassemble.3.1.bias");
+
+        for (int i = 0; i < 4; ++i) {
+            copy_bf16("decoder.convs." + std::to_string(i) + ".weight");
+            const std::string fp = "decoder.fusions." + std::to_string(i) + ".";
+            if (i < 3) {
+                copy_bf16(fp + "resnet1.residual.1.weight");
+                copy_bf16(fp + "resnet1.residual.1.bias");
+                copy_bf16(fp + "resnet1.residual.3.weight");
+                copy_bf16(fp + "resnet1.residual.3.bias");
+            }
+            copy_bf16(fp + "resnet2.residual.1.weight");
+            copy_bf16(fp + "resnet2.residual.1.bias");
+            copy_bf16(fp + "resnet2.residual.3.weight");
+            copy_bf16(fp + "resnet2.residual.3.bias");
+            copy_bf16(fp + "deconv.weight");
+            copy_bf16(fp + "out_conv.weight");
+            copy_bf16(fp + "out_conv.bias");
+        }
+
+        copy_f32("head.0.weight"); copy_f32("head.0.bias");
+        copy_f32("head.1.weight"); copy_f32("head.1.bias");
+        copy_f32("head.2.weight"); copy_f32("head.2.bias");
+        copy_f32("head.4.weight"); copy_f32("head.4.bias");
+
+        write_safetensors_file(
+            dst_dir + "/model.safetensors",
+            {
+                {"format", "blackwell_mxfp8_v1"},
+                {"quantization", "mxfp8_e4m3_e8m0_blk32_sm120"},
+                {"backbone_preset", c.backbone_preset},
+            },
+            entries);
+    } catch (...) {
+        cudaFree(d_bf16); cudaFree(d_fp8); cudaFree(d_sf); cudaStreamDestroy(stream);
+        throw;
+    }
+    cudaFree(d_bf16);
+    cudaFree(d_fp8);
+    cudaFree(d_sf);
+    cudaStreamDestroy(stream);
 }
 
 } // namespace depthpro2
